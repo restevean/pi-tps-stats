@@ -84,13 +84,12 @@ interface StreamingState {
 	kind: "streaming";
 	usage: PromptUsage;
 	responseStartTime: number;
-	// Where TTFT is measured from, fixed at message start: a reset restarts the rates, not the TTFT.
+	// Where TTFT is measured from, fixed at message start: independent of the rate measurement window.
 	ttftStartTime: number;
 	firstOutputTime: number | undefined;
 	measurementStartTime: number | undefined;
 	measurementBaseline: number;
 	totalChars: number;
-	providerOutputBaseline: number;
 	lastProviderOutput: number;
 	reportedOutputTokens: number;
 	usesReportedUsage: boolean;
@@ -131,7 +130,8 @@ export default function (pi: ExtensionAPI): void {
 	// Session TTFT, a plain mean over the completed responses that produced output.
 	let sessionTtftSum = 0;
 	let sessionTtftCount = 0;
-	// One entry per completed response, for /tps stats. Cleared with the session.
+	let resetPending = false;
+	// One entry per completed response, for /tps stats. Cleared on reset or session change.
 	let samples: ResponseSample[] = [];
 	let ui: ExtensionUIContext | undefined;
 	let hasUI = false;
@@ -384,21 +384,8 @@ export default function (pi: ExtensionAPI): void {
 		);
 	};
 
-	pi.on("session_start", (_event, ctx) => {
-		ui = ctx.ui;
-		hasUI = ctx.hasUI;
-		customWidgets = ctx.mode === "tui";
-		sessionTokens = 0;
-		sessionSeconds = 0;
-		sessionTtftSum = 0;
-		sessionTtftCount = 0;
-		samples = [];
-		lastReading = undefined;
-		ensureWidget();
-	});
-
-	pi.on("session_shutdown", () => {
-		clearUi();
+	const clearMetrics = (): void => {
+		resetPending = false;
 		state = undefined;
 		sessionTokens = 0;
 		sessionSeconds = 0;
@@ -408,8 +395,32 @@ export default function (pi: ExtensionAPI): void {
 		lastReading = undefined;
 		pendingProviderRequestTime = undefined;
 		pendingTurnStartTime = undefined;
+	};
+
+	const resetMetrics = (resetUi: ExtensionUIContext): void => {
+		clearMetrics();
+		closePanel?.();
+		clearUi();
+		resetUi.notify("tps-stats metrics cleared", "info");
+	};
+
+	pi.on("session_start", (_event, ctx) => {
+		ui = ctx.ui;
+		hasUI = ctx.hasUI;
+		customWidgets = ctx.mode === "tui";
+		clearMetrics();
+		ensureWidget();
+	});
+
+	pi.on("session_shutdown", () => {
+		clearUi();
+		clearMetrics();
 		ui = undefined;
 		hasUI = false;
+	});
+
+	pi.on("agent_settled", (_event, ctx) => {
+		if (resetPending) resetMetrics(ctx.ui);
 	});
 
 	pi.on("turn_start", () => {
@@ -436,7 +447,6 @@ export default function (pi: ExtensionAPI): void {
 			measurementStartTime: undefined,
 			measurementBaseline: 0,
 			totalChars: 0,
-			providerOutputBaseline: 0,
 			lastProviderOutput: 0,
 			reportedOutputTokens: 0,
 			usesReportedUsage: false,
@@ -469,19 +479,17 @@ export default function (pi: ExtensionAPI): void {
 		let switchedToReportedUsage = false;
 
 		if (Number.isFinite(providerOutput) && providerOutput > stream.lastProviderOutput) {
-			const previousOutput = Math.max(stream.lastProviderOutput, stream.providerOutputBaseline);
+			const previousOutput = stream.lastProviderOutput;
 			stream.lastProviderOutput = providerOutput;
-			if (providerOutput > stream.providerOutputBaseline) {
-				providerAdvanced = true;
-				if (!stream.usesReportedUsage) {
-					stream.usesReportedUsage = true;
-					stream.samples = [];
-					stream.peakRate = 0;
-					switchedToReportedUsage = true;
-				}
-				stream.reportedOutputTokens = providerOutput - stream.providerOutputBaseline;
-				stream.samples.push({ t: now, tokens: providerOutput - previousOutput });
+			providerAdvanced = true;
+			if (!stream.usesReportedUsage) {
+				stream.usesReportedUsage = true;
+				stream.samples = [];
+				stream.peakRate = 0;
+				switchedToReportedUsage = true;
 			}
+			stream.reportedOutputTokens = providerOutput;
+			stream.samples.push({ t: now, tokens: providerOutput - previousOutput });
 		}
 
 		if (chars > 0) {
@@ -512,25 +520,21 @@ export default function (pi: ExtensionAPI): void {
 		const stream = state;
 		const usage = readUsage(event.message.usage);
 		const outputTokens = usage.output;
-		const windowOutputTokens = Math.max(0, outputTokens - stream.providerOutputBaseline);
 		let measurementStart = stream.measurementStartTime ?? stream.responseStartTime;
 		let measuredTokens =
-			stream.measurementStartTime === undefined ? windowOutputTokens : measuredOutputTokens(stream, windowOutputTokens);
+			stream.measurementStartTime === undefined ? outputTokens : measuredOutputTokens(stream, outputTokens);
 		if (measuredTokens < 1) {
 			// The window captured less than a full output token, for example a final provider
-			// total at or below the estimated baseline. Fall back to response timing
-			// (or reset timing after a reset), retaining the pre-reset token exclusion.
+			// total at or below the measurement baseline. Fall back to response timing.
 			measurementStart = stream.responseStartTime;
-			measuredTokens = windowOutputTokens;
+			measuredTokens = outputTokens;
 		}
 		const elapsedSec = (now - measurementStart) / 1000;
 		const generationSeconds = Math.max(elapsedSec, 0.001);
 		const averageRate = measuredTokens / generationSeconds;
 		// Two filters keep the statistics comparable. Less than one measured token is not a
-		// speed measurement: an empty message, or a /tps reset after which no more output
-		// arrived (including the fraction an estimated baseline can leave), would pull the
-		// minimum down and dilute the averages. And a response Pi reports as aborted or failed
-		// is left out: a fragment of a rate curve is not a comparable sample. Every other
+		// speed measurement: an empty message would pull the minimum down and dilute the
+		// averages. A response Pi reports as aborted or failed is also left out: a fragment of a rate curve is not a comparable sample. Every other
 		// reason in pi-ai's StopReason union is counted: "stop", "length", "toolUse",
 		// "pending" and "deferred" (the token filter above drops one that carries no output),
 		// and so is a reason missing from the union, rather than silently emptying the
@@ -675,7 +679,7 @@ export default function (pi: ExtensionAPI): void {
 		["status", "Same line as a host status"],
 		["on", "Show the display"],
 		["off", "Hide the display"],
-		["reset", "Clear the summary or restart the measurement"],
+		["reset", "Clear metrics now or when the agent becomes idle"],
 		["out-in", "Toggle the output and input counters (or out-in on|off)"],
 		["ttft", "Toggle the TTFT and its average (or ttft on|off)"],
 		["cache", "Toggle the cache counts and cache % (or cache on|off)"],
@@ -729,30 +733,16 @@ export default function (pi: ExtensionAPI): void {
 			case "stats":
 				return showStats(ctx.ui);
 			case "reset":
-				if (state?.kind === "streaming") {
-					const now = Date.now();
-					state.responseStartTime = now;
-					state.measurementStartTime = now;
-					state.measurementBaseline = 0;
-					state.providerOutputBaseline =
-						state.lastProviderOutput > 0
-							? state.lastProviderOutput
-							: state.providerOutputBaseline + estimatedTokens(state.totalChars);
-					state.totalChars = 0;
-					state.reportedOutputTokens = 0;
-					state.samples = [];
-					state.peakRate = 0;
-					state.lastRender = now;
-					lastReading = undefined;
-					render();
-					ctx.ui.notify("Current tps-stats measurement reset", "info");
-				} else if (state?.kind === "final") {
-					state = undefined;
-					lastReading = undefined;
-					clearUi();
-					ctx.ui.notify("Final tps-stats summary cleared", "info");
+				if (ctx.isIdle()) {
+					if (state || lastReading !== undefined || samples.length > 0 || sessionTtftCount > 0) {
+						resetMetrics(ctx.ui);
+					} else {
+						clearMetrics();
+						ctx.ui.notify("No tps-stats metrics to reset", "info");
+					}
 				} else {
-					ctx.ui.notify("No tps-stats metrics to reset", "info");
+					resetPending = true;
+					ctx.ui.notify("tps-stats reset queued until the agent is idle", "info");
 				}
 				return Promise.resolve();
 			default:

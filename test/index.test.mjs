@@ -116,6 +116,7 @@ function createHarness({ mode = "tui", hasUI = true, withKeybindings = true, out
 		mode,
 		ui,
 		hasUI,
+		isIdle: () => true,
 		model: { id: "configured-model" },
 	};
 	const pi = {
@@ -218,7 +219,6 @@ test("updates a persistent widget without moving it relative to the YOLO banner"
 		usageUpdate(h, 40);
 		h.handlers.get("message_end")({ message: assistantMessage({ output: 40 }) }, h.ctx);
 		h.handlers.get("message_start")({ message: assistantMessage() }, h.ctx);
-		await h.commands.get("tps").handler("reset", h.ctx);
 		await h.commands.get("tps").handler("widget", h.ctx);
 		assert.equal(h.widgetCalls.filter((call) => call.key === "tps-stats" && call.content !== undefined).length, 1);
 		assert.deepEqual([...h.widgets.keys()], order);
@@ -777,31 +777,60 @@ test("a response whose first reading is 0 shows the zero line when no reading ex
 	});
 });
 
-test("/tps reset forgets the held reading: the live line shows its zeros and a cleared summary stays cleared", async () => {
+test("busy reset preserves measurements through tool turns and retries until the agent settles", async () => {
 	await withFakeClock(async (setNow) => {
-		const h = createHarness();
-		await respond(h, setNow, 1000, 2000, { output: 100, input: 10 });
-		setNow(5000);
-		h.handlers.get("message_start")({ message: assistantMessage() }, h.ctx);
-		setNow(5100);
-		usageUpdate(h, 7);
-		assert.equal(h.view.widget[0], FIRST_SUMMARY);
-
+		const h = createHarness({ ttft: true });
+		const control = createHarness({ ttft: true });
+		h.ctx.isIdle = () => false;
+		for (const run of [h, control]) {
+			await respond(run, setNow, 1000, 2000, { output: 100, cacheRead: 50 });
+			setNow(3000);
+			run.handlers.get("message_start")({ message: assistantMessage() }, run.ctx);
+			setNow(3250);
+			usageUpdate(run, 20);
+		}
+		const before = h.view.widget;
 		await h.commands.get("tps").handler("reset", h.ctx);
-		assert.deepEqual(h.view.widget, [
-			"TPS 0.0 tok/s, avg 100 tok/s, out 0, in 0, cache 0/0, cache % 0.0%/0.0%, total 0, 0.0s",
+		assert.deepEqual(h.view.notifications, [
+			{ message: "tps-stats reset queued until the agent is idle", type: "info" },
 		]);
-		setNow(9000);
-		await h.commands.get("tps").handler("on", h.ctx);
-		assert.deepEqual(h.view.widget, [
-			"TPS 0.0 tok/s, avg 20.4 tok/s, out 0, in 0, cache 0/0, cache % 0.0%/0.0%, total 0, 3.9s",
-		]);
-
-		h.handlers.get("message_end")({ message: assistantMessage({ output: 0 }) }, h.ctx);
-		await h.commands.get("tps").handler("reset", h.ctx);
-		assert.equal(h.view.widget, undefined, "resetting a final summary clears the line");
-		h.handlers.get("message_start")({ message: assistantMessage() }, h.ctx);
-		assert.equal(h.view.widget[0].slice(0, 14), "TPS ~0.0 tok/s", "and nothing is held afterwards");
+		assert.deepEqual(h.view.widget, before);
+		for (const run of [h, control]) {
+			setNow(3500);
+			usageUpdate(run, 120);
+			setNow(4500);
+			run.handlers.get("message_end")({ message: assistantMessage({ output: 120, stopReason: "toolUse" }) }, run.ctx);
+		}
+		assert.deepEqual(h.view.widget, control.view.widget);
+		for (const run of [h, control]) {
+			run.handlers.get("turn_start")({}, run.ctx);
+			await ttftResponse(run, setNow, { request: 5000, start: 5000, first: 5750, end: 6750, output: 50 });
+		}
+		assert.deepEqual(h.view.widget, control.view.widget);
+		// Pi can end a loop and start a retry while the session is still busy.
+		h.handlers.get("agent_end")?.({ messages: [] }, h.ctx);
+		assert.deepEqual(h.view.widget, control.view.widget);
+		for (const run of [h, control]) {
+			await ttftResponse(run, setNow, { request: 7000, start: 7000, first: 7250, end: 8250, output: 50 });
+		}
+		assert.deepEqual(h.view.widget, control.view.widget);
+		assert.equal(h.view.notifications.length, 1);
+		const open = h.commands.get("tps").handler("stats", h.ctx);
+		assert.match(h.panels[0].component.render(80).join("\n"), /4 responses/);
+		h.ctx.isIdle = () => true;
+		h.handlers.get("agent_settled")({ messages: [] }, h.ctx);
+		await open;
+		assert.equal(h.panels[0].closes, 1);
+		assert.equal(h.view.widget, undefined);
+		assert.deepEqual(h.view.notifications.at(-1), { message: "tps-stats metrics cleared", type: "info" });
+		await h.commands.get("tps").handler("stats", h.ctx);
+		assert.equal(h.view.notifications.at(-1).message, "No completed responses yet");
+		await ttftResponse(h, setNow, { request: 9000, start: 9000, first: 9250, end: 10250, output: 50 });
+		assert.match(h.view.widget[0], /^TPS 30\.0 tok\/s, avg 30\.0 tok\/s, TTFT 0\.25s, avg 0\.25s, /);
+		const reading = h.view.widget;
+		h.handlers.get("agent_settled")({ messages: [] }, h.ctx);
+		assert.deepEqual(h.view.widget, reading);
+		assert.equal(h.view.notifications.filter(({ message }) => message === "tps-stats metrics cleared").length, 1);
 	});
 });
 
@@ -828,7 +857,7 @@ test("without a summary on screen a starting response still shows its zero line"
 		setNow(5000);
 		h.handlers.get("message_start")({ message: assistantMessage() }, h.ctx);
 		assert.deepEqual(h.view.widget, [
-			"TPS ~0.0 tok/s, avg 100 tok/s, out ~0, in 0, cache 0/0, cache % 0.0%/0.0%, total ~0, 0.0s",
+			"TPS ~0.0 tok/s, avg 0.0 tok/s, out ~0, in 0, cache 0/0, cache % 0.0%/0.0%, total ~0, 0.0s",
 		]);
 	});
 });
@@ -857,10 +886,10 @@ test("status mode shows the same text as the configured widget, live and final",
 	});
 });
 
-test("ignores empty deltas and resets only the active measurement window", async () => {
+test("ignores empty deltas", async () => {
 	await withFakeClock(async (setNow) => {
 		const harness = createHarness();
-		const { handlers, commands, ctx, view } = harness;
+		const { handlers, ctx, view } = harness;
 
 		setNow(5000);
 		handlers.get("message_start")({ message: assistantMessage() }, ctx);
@@ -876,90 +905,21 @@ test("ignores empty deltas and resets only the active measurement window", async
 			"TPS ~0.0 tok/s, avg 0.0 tok/s, out ~100, in 0, cache 0/0, cache % 0.0%/0.0%, total ~100, 0.0s",
 		]);
 
-		setNow(5300);
-		await commands.get("tps").handler("reset", ctx);
-		assert.deepEqual(view.widget, [
-			"TPS ~0.0 tok/s, avg 0.0 tok/s, out ~0, in 0, cache 0/0, cache % 0.0%/0.0%, total ~0, 0.0s",
-		]);
-
 		setNow(5500);
 		update(harness, "x".repeat(400));
 		assert.deepEqual(view.widget, [
-			"TPS ~500 tok/s, avg 500 tok/s, out ~100, in 0, cache 0/0, cache % 0.0%/0.0%, total ~100, 0.2s",
+			"TPS ~333 tok/s, avg 333 tok/s, out ~200, in 0, cache 0/0, cache % 0.0%/0.0%, total ~200, 0.3s",
 		]);
 
 		setNow(6000);
 		handlers.get("message_end")({ message: assistantMessage({ output: 500 }) }, ctx);
 		assert.deepEqual(view.widget, [
-			"TPS 571 tok/s, avg 571 tok/s, out 500, in 0, cache 0/0, cache % 0.0%/0.0%, total 500, 0.7s",
+			"TPS 500 tok/s, avg 500 tok/s, out 500, in 0, cache 0/0, cache % 0.0%/0.0%, total 500, 0.8s",
 		]);
 
 		handlers.get("session_shutdown")({ reason: "quit" }, ctx);
 		assert.equal(view.widget, undefined);
 		assert.equal(view.status, undefined);
-	});
-});
-
-test("streaming reset excludes earlier reported tokens from final average and peak", async () => {
-	await withFakeClock(async (setNow) => {
-		const harness = createHarness();
-		const { handlers, commands, ctx, view } = harness;
-		handlers.get("message_start")({ message: assistantMessage() }, ctx);
-		setNow(1500);
-		usageUpdate(harness, 100);
-		setNow(2000);
-		await commands.get("tps").handler("reset", ctx);
-		setNow(3000);
-		usageUpdate(harness, 200);
-		assert.deepEqual(view.widget, [
-			"TPS 100 tok/s, avg 100 tok/s, out 100, in 0, cache 0/0, cache % 0.0%/0.0%, total 100, 1.0s",
-		]);
-		handlers.get("message_end")({ message: assistantMessage({ output: 200 }) }, ctx);
-		assert.deepEqual(view.widget, [
-			"TPS 100 tok/s, avg 100 tok/s, out 200, in 0, cache 0/0, cache % 0.0%/0.0%, total 200, 1.0s",
-		]);
-	});
-});
-
-test("streaming reset with no later output does not fall back to pre-reset tokens", async () => {
-	await withFakeClock(async (setNow) => {
-		const harness = createHarness();
-		const { handlers, commands, ctx, view } = harness;
-		handlers.get("message_start")({ message: assistantMessage() }, ctx);
-		setNow(1500);
-		usageUpdate(harness, 100);
-		setNow(2000);
-		await commands.get("tps").handler("reset", ctx);
-		setNow(3000);
-		handlers.get("message_end")({ message: assistantMessage({ output: 100 }) }, ctx);
-		assert.deepEqual(view.widget, [
-			"TPS 0.0 tok/s, avg 0.0 tok/s, out 100, in 0, cache 0/0, cache % 0.0%/0.0%, total 100, 1.0s",
-		]);
-	});
-});
-
-test("repeated resets before provider usage preserve the estimated pre-reset baseline", async () => {
-	await withFakeClock(async (setNow) => {
-		const harness = createHarness();
-		const { handlers, commands, ctx, view } = harness;
-		handlers.get("message_start")({ message: assistantMessage() }, ctx);
-		setNow(1500);
-		update(harness, "x".repeat(400));
-		setNow(2000);
-		await commands.get("tps").handler("reset", ctx);
-		setNow(2500);
-		update(harness, "x".repeat(200));
-		setNow(3000);
-		await commands.get("tps").handler("reset", ctx);
-		setNow(4000);
-		usageUpdate(harness, 250);
-		assert.deepEqual(view.widget, [
-			"TPS 100 tok/s, avg 100 tok/s, out 100, in 0, cache 0/0, cache % 0.0%/0.0%, total 100, 1.0s",
-		]);
-		handlers.get("message_end")({ message: assistantMessage({ output: 250 }) }, ctx);
-		assert.deepEqual(view.widget, [
-			"TPS 100 tok/s, avg 100 tok/s, out 250, in 0, cache 0/0, cache % 0.0%/0.0%, total 250, 1.0s",
-		]);
 	});
 });
 
@@ -1002,7 +962,7 @@ test("the live line folds the current response into the session average", async 
 	});
 });
 
-test("clearing the summary keeps the session average; a new session starts it over", async () => {
+test("clearing the summary clears the session average; a new session also starts it over", async () => {
 	await withFakeClock(async (setNow) => {
 		const h = createHarness();
 		h.handlers.get("message_start")({ message: assistantMessage() }, h.ctx);
@@ -1014,8 +974,7 @@ test("clearing the summary keeps the session average; a new session starts it ov
 		h.handlers.get("message_start")({ message: assistantMessage() }, h.ctx);
 		setNow(5000);
 		h.handlers.get("message_end")({ message: assistantMessage({ output: 100 }) }, h.ctx);
-		// 200 tokens over 3.0s.
-		assert.match(h.view.widget[0], /^TPS 50\.0 tok\/s, avg 66\.7 tok\/s, /);
+		assert.match(h.view.widget[0], /^TPS 50\.0 tok\/s, avg 50\.0 tok\/s, /);
 		h.handlers.get("session_shutdown")({}, h.ctx);
 		h.handlers.get("session_start")({}, h.ctx);
 		setNow(6000);
@@ -1076,11 +1035,10 @@ test("/tps stats opens a panel with the session statistics and closes with Esc",
 	});
 });
 
-test("/tps stats survives reset and status mode, and starts over with a new session", async () => {
+test("/tps stats survives status mode, and starts over with a new session", async () => {
 	await withFakeClock(async (setNow) => {
 		const h = createHarness();
 		await respond(h, setNow, 1000, 2000, { output: 100 });
-		await h.commands.get("tps").handler("reset", h.ctx);
 		await h.commands.get("tps").handler("status", h.ctx);
 		const open = h.commands.get("tps").handler("stats", h.ctx);
 		assert.ok(h.panels[0].component.render(80).join("\n").includes("1 response"));
@@ -1381,17 +1339,16 @@ test("a click after an aborted first response says there is no data, though the 
 	});
 });
 
-test("after /tps reset clears the final summary there is no line to click, though samples remain", async () => {
+test("after /tps reset clears the final summary there is no line to click, and no samples remain", async () => {
 	await withFakeClock(async (setNow) => {
 		const h = createHarness();
 		await respond(h, setNow, 1000, 2000, { output: 100 });
 		await h.commands.get("tps").handler("reset", h.ctx);
 		assert.equal(h.widgets.size, 0, "the line is gone, so there is no component left to receive a click");
 		assert.equal(h.panels.length, 0);
-		const open = h.commands.get("tps").handler("stats", h.ctx);
-		assert.equal(h.panels.length, 1, "the recorded sample is still there for /tps stats");
-		h.panels[0].component.handleInput("\u001b");
-		await open;
+		await h.commands.get("tps").handler("stats", h.ctx);
+		assert.equal(h.panels.length, 0);
+		assert.equal(h.view.notifications.at(-1).message, "No completed responses yet");
 	});
 });
 
@@ -1610,71 +1567,6 @@ test("a short terminal shrinks the graphs so the centered panel still fits in 90
 			await open;
 		}
 		assert.deepEqual(heights, [18, 24], "26 rows get 3-row graphs; 27 rows (24 / 0.9) get the full panel");
-	});
-});
-
-test("a reset that leaves no measured output is not a statistics sample", async () => {
-	await withFakeClock(async (setNow) => {
-		const h = createHarness();
-		await respond(h, setNow, 1000, 2000, { output: 100 });
-		// Second message: 100 tokens arrive, the user resets, and nothing more is produced.
-		setNow(3000);
-		h.handlers.get("message_start")({ message: assistantMessage() }, h.ctx);
-		setNow(3500);
-		usageUpdate(h, 100);
-		setNow(4000);
-		await h.commands.get("tps").handler("reset", h.ctx);
-		setNow(5000);
-		h.handlers.get("message_end")({ message: assistantMessage({ output: 100 }) }, h.ctx);
-		assert.match(h.view.widget[0], /^TPS 0\.0 tok\/s, avg 100 tok\/s, /, "the line still shows the empty window");
-		const open = h.commands.get("tps").handler("stats", h.ctx);
-		const text = h.panels[0].component.render(80).join("\n");
-		assert.ok(text.includes("1 response"), `only the first message counts: ${text}`);
-		assert.ok(text.includes("avg 100  ┄ max 100  ┄ min 100"), "the 0 tok/s window did not pull the minimum down");
-		h.panels[0].component.handleInput("q");
-		await open;
-	});
-});
-
-test("a reset followed by more output still records that message, measured after the reset", async () => {
-	await withFakeClock(async (setNow) => {
-		const h = createHarness();
-		await respond(h, setNow, 1000, 2000, { output: 100 });
-		setNow(3000);
-		h.handlers.get("message_start")({ message: assistantMessage() }, h.ctx);
-		setNow(3500);
-		usageUpdate(h, 100);
-		setNow(4000);
-		await h.commands.get("tps").handler("reset", h.ctx);
-		setNow(5000);
-		usageUpdate(h, 200);
-		h.handlers.get("message_end")({ message: assistantMessage({ output: 200 }) }, h.ctx);
-		const open = h.commands.get("tps").handler("stats", h.ctx);
-		assert.ok(h.panels[0].component.render(80).join("\n").includes("2 responses"));
-		h.panels[0].component.handleInput("q");
-		await open;
-	});
-});
-
-test("an estimated-mode reset that leaves less than one token is not a statistics sample", async () => {
-	await withFakeClock(async (setNow) => {
-		const h = createHarness();
-		await respond(h, setNow, 1000, 2000, { output: 100 });
-		setNow(3000);
-		h.handlers.get("message_start")({ message: assistantMessage() }, h.ctx);
-		setNow(3500);
-		// 402 characters estimate 100.5 tokens; the provider later reports 101, so 0.5 is left.
-		update(h, "x".repeat(402));
-		setNow(4000);
-		await h.commands.get("tps").handler("reset", h.ctx);
-		setNow(5000);
-		h.handlers.get("message_end")({ message: assistantMessage({ output: 101 }) }, h.ctx);
-		const open = h.commands.get("tps").handler("stats", h.ctx);
-		const text = h.panels[0].component.render(80).join("\n");
-		assert.ok(text.includes("1 response"), `half a token is not a measurement: ${text}`);
-		assert.match(h.view.widget[0], /avg 100 tok\/s, /, "and it does not touch the session average");
-		h.panels[0].component.handleInput("q");
-		await open;
 	});
 });
 
@@ -2007,27 +1899,24 @@ test("without a provider request event, TTFT runs from the turn start, as with a
 	});
 });
 
-test("the TTFT average survives /tps reset, a reset keeps the response's TTFT, and a new session clears it", async () => {
+test("idle reset clears the status and TTFT average without changing display preferences", async () => {
 	await withFakeClock(async (setNow) => {
 		const h = createHarness({ outIn: false, ttft: true });
 		await ttftResponse(h, setNow, { request: 1000, start: 1000, first: 1500, end: 2500, output: 120 });
+		await h.commands.get("tps").handler("status", h.ctx);
+		await h.commands.get("tps").handler("cache off", h.ctx);
+		assert.ok(h.view.status);
 		await h.commands.get("tps").handler("reset", h.ctx);
-		assert.deepEqual(h.view.notifications.at(-1), { message: "Final tps-stats summary cleared", type: "info" });
-		// A reset mid-response, without a provider request or turn start, restarts the rates only.
-		setNow(3000);
-		h.handlers.get("message_start")({ message: assistantMessage() }, h.ctx);
-		setNow(3250);
-		update(h, "x".repeat(80), "text_delta", 20);
-		setNow(3500);
-		await h.commands.get("tps").handler("reset", h.ctx);
-		assert.match(h.view.widget[0], /, TTFT 0\.25s, avg 0\.38s, /, "the reset kept the TTFT and the average");
-		setNow(4500);
-		h.handlers.get("message_end")({ message: assistantMessage({ output: 120 }) }, h.ctx);
-		assert.match(h.view.widget[0], /, TTFT 0\.25s, avg 0\.38s, /);
+		assert.equal(h.view.status, undefined);
+		assert.deepEqual(h.view.notifications.at(-1), { message: "tps-stats metrics cleared", type: "info" });
+		await ttftResponse(h, setNow, { request: 3000, start: 3000, first: 3250, end: 4500, output: 120 });
+		assert.equal(h.view.widget, undefined);
+		assert.match(h.view.status, /, TTFT 0\.25s, avg 0\.25s, /);
+		assert.doesNotMatch(h.view.status, /cache|out /);
 		// A new session, as after /reload, starts the average over.
 		h.handlers.get("session_start")({ reason: "reload" }, h.ctx);
 		h.handlers.get("message_start")({ message: assistantMessage() }, h.ctx);
-		assert.match(h.view.widget[0], /, TTFT --, avg --, /);
+		assert.match(h.view.status, /, TTFT --, avg --, /);
 	});
 });
 

@@ -97,7 +97,7 @@ salida. Su `avg` es el promedio simple del TTFT de las respuestas completadas de
 la sesión, incluida la respuesta en curso en cuanto llega su primera salida. Las
 respuestas sin salida y las que Pi marca como abortadas o fallidas quedan fuera
 de ese promedio, pero su propia línea sí muestra su TTFT. Una sesión nueva o
-`/reload` reinician el promedio, y `/tps reset` no lo borra.
+`/reload` reinician el promedio, igual que `/tps reset`.
 
 Los contadores usan enteros completos con separadores de miles en inglés.
 `total` es la suma de los tokens de salida, entrada, caché leída y caché escrita
@@ -115,9 +115,7 @@ el tiempo de generación desde que la extensión arrancó en esta sesión, inclu
 la respuesta en curso. Está ponderado por tiempo, así que una respuesta larga y
 lenta pesa más que una corta y rápida; no es el promedio de los promedios de cada
 respuesta. Una sesión reanudada empieza desde cero, porque las respuestas
-anteriores no se reproducen. `/tps reset` borra solo el resumen mostrado o la
-medición actual, nunca el promedio de la sesión, y una sesión nueva o `/reload` lo
-reinician.
+anteriores no se reproducen. Una sesión nueva, `/reload` o `/tps reset` reinician el promedio.
 
 El TPS en vivo es la tasa móvil; el TPS final es el promedio sobre la ventana de
 generación medida. Las cifras en vivo usan el `usage.output` acumulado que
@@ -164,13 +162,14 @@ tokens observados justo antes de abrirse la ventana.
 La duración al final de la línea es la ventana de generación medida, no
 necesariamente el tiempo total de la respuesta.
 
-Tras `/tps reset` durante una respuesta, las tasas en vivo y final usan solo la
-salida posterior al reinicio. Mientras la respuesta llega, `out` y `total`
-tampoco cuentan la salida anterior al reinicio, así que bajan al reiniciar; el
-total final de tokens sigue describiendo la respuesta completa. El reinicio no
-cambia el TTFT de la respuesta ni el TTFT promedio de la sesión. Si el uso del
-proveedor no está disponible en el momento del reinicio, la salida anterior se
-estima a partir de sus fragmentos y se resta del cálculo de la tasa final.
+Cuando el agente está en reposo, `/tps reset` borra de inmediato la lectura del
+widget o del estado, los promedios de TPS y TTFT y las estadísticas, incluido el
+historial de caché. Si el agente está trabajando, el comando avisa de que el
+reinicio queda pendiente. La medición continúa durante todos los mensajes del
+asistente y los turnos con herramientas. Cuando el agente termina, se borran
+las métricas, incluidas las de la ejecución que acaba de terminar, y se avisa.
+La siguiente respuesta empieza de cero. No se modifican las preferencias de
+visualización ni la conversación.
 
 ## Estadísticas de la sesión
 
@@ -200,8 +199,8 @@ asignado a cancelar, o haciendo clic en su indicación `esc close` o en la líne
 de TPS (fuera del panel, como se describe arriba); los dos clics necesitan el
 modo pantalla completa. Es estrecho: el 26.25% del terminal, con un mínimo de 57
 columnas. Tiene una entrada por cada mensaje del asistente completado que
-produjo salida desde que empezó la sesión. Los mensajes abortados, fallidos o
-vacíos, y los que quedan con menos de un token tras un `/tps reset`, se omiten,
+produjo salida desde el inicio de la sesión o desde el último reinicio efectivo.
+Los mensajes abortados, fallidos o vacíos se omiten,
 y también quedan fuera del `avg` de la línea del widget. El panel contiene:
 
 - Dos gráficos de barras compactos con eje de valores, uno para el TPS y otro
@@ -247,7 +246,7 @@ total de tokens de salida entre el tiempo total de generación, y el % de caché
 es el total de tokens de caché entre el total de tokens de prompt
 (`input + cacheRead + cacheWrite`), no un promedio de porcentajes. Los datos solo
 viven en memoria; una sesión nueva, `/reload` o una sesión reanudada empiezan
-desde cero, y `/tps reset` no los borra. Sin componentes de terminal (modo RPC),
+desde cero. `/tps reset` también los borra. Sin componentes de terminal (modo RPC),
 el mismo texto se envía como notificación.
 
 ## Métricas de prompt y caché
@@ -323,7 +322,7 @@ prompts. Usa `/tps status` para publicar el mismo texto como status, y
 | `/tps widget`     | Activa el widget persistente sobre el editor                   |
 | `/tps status`     | Publica la misma línea como status del host                    |
 | `/tps stats`      | Abre un panel con estadísticas de la sesión y gráficos         |
-| `/tps reset`      | Reinicia la medición activa o borra el resumen final           |
+| `/tps reset`      | Borra las métricas ahora o cuando el agente esté en reposo     |
 | `/tps out-in on`  | Muestra `out` e `in` en la línea (`total` se muestra siempre)  |
 | `/tps out-in off` | Vuelve a ocultar `out` e `in` (por defecto)                    |
 | `/tps out-in`     | Alterna `out` e `in`                                           |

@@ -18,7 +18,7 @@ Requires pi 1.x. The widget uses a dedicated `#7E86AE` foreground color without
 changing the active theme or the rest of the UI.
 
 In terminal mode, the widget is registered once per visible lifetime. Streaming
-updates, subsequent responses, and active measurement resets repaint that same
+updates and subsequent responses repaint that same
 component instead of registering it again. Long lines are truncated to the
 terminal width, keeping the TPS text on one row, followed by one blank row.
 Switching to status mode, hiding the display, or ending the session removes only
@@ -96,7 +96,7 @@ is the plain mean TTFT of the session's completed responses, including the
 response in progress once its first output arrives. Responses that produced no
 output, and responses Pi reports as aborted or failed, are left out of that
 mean, but their own line still shows their TTFT. A new session or `/reload`
-starts the mean over, and `/tps reset` does not clear it.
+starts the mean over, as does `/tps reset`.
 
 Counts use full integers with English thousands separators. `total` is the sum
 of output, input, cache-read, and cache-write tokens for the current response,
@@ -114,9 +114,7 @@ write 100 produces `80.0%/10.0%`. With no prompt tokens it shows `0.0%/0.0%`.
 since the extension started in this session, including the response in progress.
 It is weighted by time, so one long slow response counts more than a short fast
 one; it is not the mean of the per-response averages. A resumed session starts
-from zero because earlier responses are not replayed. `/tps reset` clears only
-the displayed summary or the current measurement, never the session average, and
-a new session or `/reload` starts it over.
+from zero because earlier responses are not replayed. A new session, `/reload`, or `/tps reset` starts the average over.
 
 Live TPS is the rolling rate; final TPS is the average over the measured
 generation window. Live figures use Pi's cumulative provider-reported
@@ -159,13 +157,12 @@ which can include the few tokens observed just before the window opened.
 The duration at the end of the line is the measured generation window, not
 necessarily the whole response time.
 
-After `/tps reset` during a response, live and final rates use only output
-since the reset. While the response streams, `out` and `total` also leave out
-the output before the reset, so they drop at the reset; the final token total
-still describes the complete response. The response's TTFT and the session TTFT
-average are not changed by a reset.
-If provider usage is unavailable at reset time, the earlier output is estimated
-from its deltas and subtracted from the final rate calculation.
+When the agent is idle, `/tps reset` immediately clears the widget or status
+reading, TPS and TTFT averages, and statistics including cache history. If the
+agent is working, the command confirms that the reset is queued. Measurement
+continues through all assistant messages and tool turns. When the agent finishes,
+the command clears the metrics, including that run, and notifies you. The next
+response starts fresh. Display preferences and the conversation are unchanged.
 
 ## Session statistics
 
@@ -191,8 +188,7 @@ panel. Close it with Esc, `q` or Ctrl+C, with any key you bound to cancel, or by
 clicking either its `esc close` hint or the TPS line (outside the panel, as described
 above); both clicks need fullscreen mode. It is
 narrow: 26.25% of the terminal, at least 57 columns. It has one entry per completed
-assistant message that produced output since the session started. Aborted, failed or
-empty messages, and messages left with less than one token after a `/tps reset`, are
+assistant message that produced output since the session started or the last reset took effect. Aborted, failed or empty messages are
 skipped, and are also left out of the `avg` on the widget line. The panel contains:
 
 - Two compact bar graphs with a value axis, one for TPS and one for cache read
@@ -231,7 +227,7 @@ Minimum and maximum are per message. Averages are weighted: TPS is total output
 tokens over total generation time, and cache % is total cache tokens over total
 prompt tokens (`input + cacheRead + cacheWrite`), not a mean of percentages. The
 data lives in memory only; a new session, `/reload` or a resumed session starts
-from zero, and `/tps reset` does not clear it. Without terminal components (RPC
+from zero. `/tps reset` also clears it. Without terminal components (RPC
 mode) the same text is sent as a notification.
 
 ## Prompt and cache metrics
@@ -307,7 +303,7 @@ to switch back.
 | `/tps widget`     | Enable the persistent widget above the editor             |
 | `/tps status`     | Publish the same line as a host status instead            |
 | `/tps stats`      | Open a panel with session statistics and graphs           |
-| `/tps reset`      | Reset an active measurement or clear the final summary    |
+| `/tps reset`      | Clear metrics now or when the agent becomes idle          |
 | `/tps out-in on`  | Show `out` and `in` on the line (`total` is always shown) |
 | `/tps out-in off` | Hide `out` and `in` again (the default)                   |
 | `/tps out-in`     | Toggle `out` and `in`                                     |
